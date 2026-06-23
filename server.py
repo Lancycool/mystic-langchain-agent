@@ -1,8 +1,14 @@
 import os
 import uuid
 import asyncio
+import html
 import tempfile
 from typing import List, Optional
+import requests
+from dotenv import load_dotenv
+
+load_dotenv()
+os.environ.setdefault("USER_AGENT", "mystic-langchain-agent")
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi import BackgroundTasks
@@ -16,18 +22,17 @@ from langchain_community.chat_message_histories import ChatMessageHistory
 from langchain_community.chat_message_histories import RedisChatMessageHistory
 from langchain_community.document_loaders import PyPDFLoader, WebBaseLoader
 from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain_community.vectorstores import Qdrant
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, PointStruct, VectorParams
-from dotenv import load_dotenv
 from openai import APIConnectionError, APIStatusError, AuthenticationError
 from openai import BadRequestError, OpenAIError, PermissionDeniedError
 from pydantic import BaseModel, Field
-from mytools import *
-
-load_dotenv()
+from mytools import bazi, divination, dream_interpretation, get_embeddings, get_info_from_local_db, search
 
 app = FastAPI()
+
+PDF_CHUNK_SIZE = 1024 * 1024
+MAX_PDF_UPLOAD_BYTES = int(os.getenv("MAX_PDF_UPLOAD_MB", "25")) * 1024 * 1024
 
 
 class TextsRequest(BaseModel):
@@ -48,29 +53,30 @@ def save_documents_to_vector_db(docs: List[Document], empty_message: str):
     if not vectors:
         return {"ok": False, "message": empty_message}
 
-    client = QdrantClient(path="./local_qdrant")
     collection_name = "yunshi"
     vector_size = len(vectors[0])
+    client = QdrantClient(path="./local_qdrant")
+    try:
+        if not client.collection_exists(collection_name=collection_name):
+            client.create_collection(
+                collection_name=collection_name,
+                vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
+            )
 
-    if not client.collection_exists(collection_name=collection_name):
-        client.create_collection(
-            collection_name=collection_name,
-            vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
-        )
-
-    points = [
-        PointStruct(
-            id=str(uuid.uuid4()),
-            vector=vector,
-            payload={
-                "page_content": doc.page_content,
-                "metadata": doc.metadata,
-            },
-        )
-        for doc, vector in zip(documents, vectors)
-    ]
-    client.upsert(collection_name=collection_name, points=points)
-    client.close()
+        points = [
+            PointStruct(
+                id=str(uuid.uuid4()),
+                vector=vector,
+                payload={
+                    "page_content": doc.page_content,
+                    "metadata": doc.metadata,
+                },
+            )
+            for doc, vector in zip(documents, vectors)
+        ]
+        client.upsert(collection_name=collection_name, points=points)
+    finally:
+        client.close()
     print("Vector database write completed.")
     return {"ok": True, "message": "Documents added successfully!", "chunks": len(documents)}
 
@@ -152,9 +158,23 @@ class Master:
                 "voiceStyle": "cheerful"
             },
         }
-        self.prompt = ChatPromptTemplate.from_messages(
+        self.tools = [search, get_info_from_local_db, bazi, divination, dream_interpretation]
+        self.memory = self.get_memory()
+        self.memory_window = ConversationBufferWindowMemory(
+            human_prefix="用户",
+            ai_prefix="陈大师",
+            memory_key=self.MEMORY_KEY,
+            output_key="output",
+            return_messages=True,
+            k=10,
+            chat_memory=self.memory,
+        )
+        self.agent_executor = self.build_agent_executor()
+
+    def build_prompt(self):
+        return ChatPromptTemplate.from_messages(
             [
-                ( 
+                (
                     "system",
                     self.SYSTEMPLATE.format(who_you_are=self.MOODS[self.user_emotion]["roleSet"])
                 ),
@@ -166,26 +186,17 @@ class Master:
                 MessagesPlaceholder(variable_name="agent_scratchpad"),
             ],
         )
-        tools = [search, get_info_from_local_db, bazi, divination, dream_interpretation]
+
+    def build_agent_executor(self):
         agent = create_openai_tools_agent(
             llm=self.chatmodel,
-            tools=tools,
-            prompt=self.prompt
+            tools=self.tools,
+            prompt=self.build_prompt()
         )
-        self.memory = self.get_memory()
-        memory = ConversationBufferWindowMemory(
-            human_prefix="用户",
-            ai_prefix="陈大师",
-            memory_key=self.MEMORY_KEY,
-            output_key="output",
-            return_messages=True,
-            k=10,
-            chat_memory=self.memory,
-        )
-        self.agent_executor = AgentExecutor(
+        return AgentExecutor(
             agent=agent,
-            tools=tools,
-            memory=memory,
+            tools=self.tools,
+            memory=self.memory_window,
             verbose=True,
         )
 
@@ -219,15 +230,16 @@ class Master:
             chat_message_history.add_ai_message(summary.content)
             print("总结后：", chat_message_history.messages)
         return chat_message_history
-        
+
 
     def run(self, query):
         emotion = self.emotion(query)
         print("当前用户情绪：", emotion)
         # print("当前设定：", self.MOODS[self.user_emotion]["roleSet"])
+        self.agent_executor = self.build_agent_executor()
         result = self.agent_executor.invoke({"input":query, "chat_history": self.memory.messages})
         return result
-    
+
     def emotion(self, query: str):
         prompt = """
             根据用户的输入内容判断用户的情绪，回应规则如下：
@@ -238,7 +250,7 @@ class Master:
             5. 如果用户的输入内容比较开心，只返回"cheerful"，不要有其他内容，否则将受到惩罚。
             6. 如果用户的输入内容比较悲伤，只返回"depressed"，不要有其他内容，否则将受到惩罚。
             7. 如果用户的输入内容比较兴奋，只返回"upbeat"，不要有其他内容，否则将受到惩罚。
-            
+
             用户的输入内容是：{input}
         """
         chain = ChatPromptTemplate.from_template(prompt) | self.chatmodel | StrOutputParser()
@@ -247,16 +259,19 @@ class Master:
         # prompt_value = ChatPromptTemplate.from_template(prompt).format(input=query)
         # model_output = self.chatmodel.invoke(prompt_value)
         # result = StrOutputParser().invoke(model_output)
-        
+
         self.user_emotion = result
         return result
-    
+
     def background_voice_synthesis(self, text: str, uid: str):
         asyncio.run(self.get_voice(text, uid))
 
     async def get_voice(self, text: str, uid: str):
         print("text to be converted to voice:", text)
         print(uid)
+        if not os.getenv("TTS_API_KEY"):
+            print("TTS_API_KEY is not set. Skip voice synthesis.")
+            return
 
         # Microsoft TTS
         headers = {
@@ -265,24 +280,36 @@ class Master:
             "X-Microsoft-OutputFormat": "audio-16khz-32kbitrate-mono-mp3",
             "User-Agent": "Lancy's Bot",
         }
+        escaped_text = html.escape(text, quote=False)
+        voice_style = self.MOODS.get(str(self.user_emotion), {"voiceStyle": "default"})["voiceStyle"]
         body = f"""<speak version="1.0" xmlns="https://www.w3.org/2001/10/synthesis" xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="zh-CN">
         <voice name="zh-CN-YunzeNeural">
-            <mstts:express-as style="{self.MOODS.get(str(self.user_emotion), {"voiceStyle": "default"})["voiceStyle"]}"role="SeniorMale">{text}</mstts:express-as>
+            <mstts:express-as style="{voice_style}" role="SeniorMale">{escaped_text}</mstts:express-as>
         </voice>
         </speak>"""
 
         # post request to Microsoft TTS API
-        response = requests.post("https://japanwest.tts.speech.microsoft.com/cognitiveservices/v1", headers=headers, data=body.encode("utf-8"))
-        print("response:", response)
-        if response.status_code == 200:
-            with open(f"voices/{uid}.mp3", "wb") as f:
-                f.write(response.content)
-            print(f"Voice saved as voices/{uid}.mp3")
-        pass
+        try:
+            response = requests.post(
+                "https://japanwest.tts.speech.microsoft.com/cognitiveservices/v1",
+                headers=headers,
+                data=body.encode("utf-8"),
+                timeout=30,
+            )
+            print("response:", response)
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            print("voice synthesis failed:", exc)
+            return
+
+        os.makedirs("voices", exist_ok=True)
+        with open(f"voices/{uid}.mp3", "wb") as f:
+            f.write(response.content)
+        print(f"Voice saved as voices/{uid}.mp3")
 
 @app.get("/")
 def read_root():
-    return {"Hello": "World"} 
+    return {"Hello": "World"}
 
 @app.post("/chat")
 def chat(query: str, background_tasks: BackgroundTasks, session_id: str = "default"):
@@ -293,7 +320,7 @@ def chat(query: str, background_tasks: BackgroundTasks, session_id: str = "defau
         unique_id = str(uuid.uuid4())
         background_tasks.add_task(master.background_voice_synthesis, msg["output"], unique_id)
         return {"msg": msg, "id": unique_id}
-    
+
     except PermissionDeniedError as exc:
         raise HTTPException(status_code=403, detail=f"API request was blocked: {exc}") from exc
     except AuthenticationError as exc:
@@ -324,15 +351,25 @@ async def add_pdfs(files: List[UploadFile] = File(...)):
             if not filename.lower().endswith(".pdf"):
                 raise HTTPException(status_code=400, detail=f"{filename} is not a PDF file.")
 
-            content = await file.read()
-            if not content:
+            total_size = 0
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_file:
+                temp_paths.append(temp_file.name)
+                while True:
+                    chunk = await file.read(PDF_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    total_size += len(chunk)
+                    if total_size > MAX_PDF_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"{filename} is larger than {MAX_PDF_UPLOAD_BYTES // 1024 // 1024} MB.",
+                        )
+                    temp_file.write(chunk)
+
+            if total_size == 0:
                 raise HTTPException(status_code=400, detail=f"{filename} is empty.")
 
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_file:
-                temp_file.write(content)
-                temp_paths.append(temp_file.name)
-
-            loaded_docs = PyPDFLoader(temp_paths[-1]).load()
+            loaded_docs = await asyncio.to_thread(PyPDFLoader(temp_paths[-1]).load)
             for doc in loaded_docs:
                 doc.metadata["source"] = filename
             docs.extend(loaded_docs)
@@ -343,7 +380,11 @@ async def add_pdfs(files: List[UploadFile] = File(...)):
             except OSError:
                 pass
 
-    return save_documents_to_vector_db(docs, "No documents loaded from PDF files.")
+    return await asyncio.to_thread(
+        save_documents_to_vector_db,
+        docs,
+        "No documents loaded from PDF files.",
+    )
 
 @app.post("/add_texts")
 def add_texts(request: TextsRequest):
