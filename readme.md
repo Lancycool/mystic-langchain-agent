@@ -137,21 +137,3 @@ python download_bgem3.py
 ```
 
 如果模型路径不同，请修改 `.env` 中的 `EMBEDDING_MODEL`。
-
-## 上传 GitHub 前检查
-
-上传前请确认以下内容。
-
-- `.env` 没有被提交。
-- `local_qdrant/` 和 `test_qdrant/` 没有被提交。
-- `voices/` 没有被提交。
-- 代码中没有真实 API key。
-- 依赖文件 `requirements.txt` 已经提交。
-
-可以用下面的命令做一次本地检查。
-
-```bash
-rg -n "api[_-]?key|token|secret|password|Authorization|Bearer|sk-" .
-```
-
-如果命令输出真实 key，请先删除或改成环境变量。
