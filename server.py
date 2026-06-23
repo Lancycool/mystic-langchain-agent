@@ -1,17 +1,20 @@
 import os
 import uuid
 import asyncio
+import tempfile
+from typing import List, Optional
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi import BackgroundTasks
 from langchain_openai import ChatOpenAI
 from langchain.agents import create_openai_tools_agent, AgentExecutor
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.documents import Document
 from langchain.schema import StrOutputParser
 from langchain.memory import ConversationBufferWindowMemory
 from langchain_community.chat_message_histories import ChatMessageHistory
 from langchain_community.chat_message_histories import RedisChatMessageHistory
-from langchain_community.document_loaders import WebBaseLoader
+from langchain_community.document_loaders import PyPDFLoader, WebBaseLoader
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import Qdrant
 from qdrant_client import QdrantClient
@@ -19,11 +22,57 @@ from qdrant_client.models import Distance, PointStruct, VectorParams
 from dotenv import load_dotenv
 from openai import APIConnectionError, APIStatusError, AuthenticationError
 from openai import BadRequestError, OpenAIError, PermissionDeniedError
+from pydantic import BaseModel, Field
 from mytools import *
 
 load_dotenv()
 
 app = FastAPI()
+
+
+class TextsRequest(BaseModel):
+    texts: List[str] = Field(..., min_length=1)
+    source: Optional[str] = None
+
+
+def save_documents_to_vector_db(docs: List[Document], empty_message: str):
+    documents = RecursiveCharacterTextSplitter(
+        chunk_size=800,
+        chunk_overlap=50
+    ).split_documents(docs)
+    if not documents:
+        return {"ok": False, "message": empty_message}
+
+    embeddings = get_embeddings()
+    vectors = embeddings.embed_documents([doc.page_content for doc in documents])
+    if not vectors:
+        return {"ok": False, "message": empty_message}
+
+    client = QdrantClient(path="./local_qdrant")
+    collection_name = "yunshi"
+    vector_size = len(vectors[0])
+
+    if not client.collection_exists(collection_name=collection_name):
+        client.create_collection(
+            collection_name=collection_name,
+            vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
+        )
+
+    points = [
+        PointStruct(
+            id=str(uuid.uuid4()),
+            vector=vector,
+            payload={
+                "page_content": doc.page_content,
+                "metadata": doc.metadata,
+            },
+        )
+        for doc, vector in zip(documents, vectors)
+    ]
+    client.upsert(collection_name=collection_name, points=points)
+    client.close()
+    print("Vector database write completed.")
+    return {"ok": True, "message": "Documents added successfully!", "chunks": len(documents)}
 
 
 
@@ -262,49 +311,51 @@ def chat(query: str, background_tasks: BackgroundTasks, session_id: str = "defau
 def add_urls(url: str):
     loader = WebBaseLoader(url)
     docs = loader.load()
-    documents = RecursiveCharacterTextSplitter(
-        chunk_size=800,
-        chunk_overlap=50
-    ).split_documents(docs)
-    if not documents:
-        return {"ok": False, "message": "No documents loaded from URL."}
-
-    embeddings = get_embeddings()
-    vectors = embeddings.embed_documents([doc.page_content for doc in documents])
-    client = QdrantClient(path="./local_qdrant")
-    collection_name = "yunshi"
-    vector_size = len(vectors[0])
-
-    if not client.collection_exists(collection_name=collection_name):
-        client.create_collection(
-            collection_name=collection_name,
-            vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
-        )
-
-    points = [
-        PointStruct(
-            id=str(uuid.uuid4()),
-            vector=vector,
-            payload={
-                "page_content": doc.page_content,
-                "metadata": doc.metadata,
-            },
-        )
-        for doc, vector in zip(documents, vectors)
-    ]
-    client.upsert(collection_name=collection_name, points=points)
-    client.close()
-    print("向量数据库创建完成")
-    return {"ok": "URLs added successfully!", "chunks": len(documents)}
+    return save_documents_to_vector_db(docs, "No documents loaded from URL.")
 
 
 @app.post("/add_pdfs")
-def add_pdfs():
-    return {"response": "PDFs added successfully!"}
+async def add_pdfs(files: List[UploadFile] = File(...)):
+    docs = []
+    temp_paths = []
+    try:
+        for file in files:
+            filename = file.filename or "uploaded.pdf"
+            if not filename.lower().endswith(".pdf"):
+                raise HTTPException(status_code=400, detail=f"{filename} is not a PDF file.")
+
+            content = await file.read()
+            if not content:
+                raise HTTPException(status_code=400, detail=f"{filename} is empty.")
+
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_file:
+                temp_file.write(content)
+                temp_paths.append(temp_file.name)
+
+            loaded_docs = PyPDFLoader(temp_paths[-1]).load()
+            for doc in loaded_docs:
+                doc.metadata["source"] = filename
+            docs.extend(loaded_docs)
+    finally:
+        for temp_path in temp_paths:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+    return save_documents_to_vector_db(docs, "No documents loaded from PDF files.")
 
 @app.post("/add_texts")
-def add_texts():
-    return {"response": "Texts added successfully!"}
+def add_texts(request: TextsRequest):
+    docs = [
+        Document(
+            page_content=text.strip(),
+            metadata={"source": request.source or f"text_{index}"}
+        )
+        for index, text in enumerate(request.texts, start=1)
+        if text and text.strip()
+    ]
+    return save_documents_to_vector_db(docs, "No text content provided.")
 
 
 @app.websocket("/ws")
