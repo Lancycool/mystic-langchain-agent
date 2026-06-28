@@ -27,7 +27,7 @@ from qdrant_client.models import Distance, PointStruct, VectorParams
 from openai import APIConnectionError, APIStatusError, AuthenticationError
 from openai import BadRequestError, OpenAIError, PermissionDeniedError
 from pydantic import BaseModel, Field
-from mytools import bazi, divination, dream_interpretation, get_embeddings, get_info_from_local_db, search
+from mytools import bazi, divination, dream_interpretation, get_embeddings, get_info_from_local_db, hybrid_search_local_db, search
 
 app = FastAPI()
 
@@ -397,6 +397,14 @@ def add_texts(request: TextsRequest):
         if text and text.strip()
     ]
     return save_documents_to_vector_db(docs, "No text content provided.")
+
+
+@app.get("/search_local")
+def search_local(query: str, limit: int = 4):
+    results = hybrid_search_local_db(query=query, limit=limit)
+    if isinstance(results, str):
+        return {"ok": False, "message": results, "results": []}
+    return {"ok": True, "results": results}
 
 
 @app.websocket("/ws")

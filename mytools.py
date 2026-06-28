@@ -1,16 +1,22 @@
 from langchain_community.utilities import SerpAPIWrapper
-from langchain_community.vectorstores import Qdrant
 from qdrant_client import QdrantClient
 from langchain_community.embeddings import HuggingFaceBgeEmbeddings
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate, PromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
 from langchain.agents import tool
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 import os
 import requests, json
 from dotenv import load_dotenv
 
 load_dotenv()
+
+QDRANT_PATH = os.getenv("QDRANT_PATH", "./local_qdrant")
+RAG_COLLECTION_NAME = os.getenv("RAG_COLLECTION_NAME", "yunshi")
+RAG_SEMANTIC_WEIGHT = float(os.getenv("RAG_SEMANTIC_WEIGHT", "0.65"))
+RAG_LEXICAL_WEIGHT = 1 - RAG_SEMANTIC_WEIGHT
 
 
 def require_env(name: str) -> str:
@@ -84,37 +90,179 @@ def search(query: str):
 
 @tool
 def get_info_from_local_db(query: str):
-    """只有回答关于六合贵人相关问题的时候才会使用这个工具"""
-    collection_name = "yunshi"
-    embedding = get_embeddings()
-    query_vector = embedding.embed_query(query)
-    client = QdrantClient(path="./local_qdrant")
+    """只有需要查询本地知识库资料时才会使用这个工具。工具使用混合检索，同时考虑语义相似度和关键词匹配。"""
+    results = hybrid_search_local_db(query=query, limit=4)
+    if isinstance(results, str):
+        return results
 
-    if not client.collection_exists(collection_name=collection_name):
+    formatted_results = []
+    for index, item in enumerate(results, start=1):
+        content = item["content"]
+        metadata = item["metadata"]
+        source = metadata.get("source", "")
+        page = metadata.get("page")
+        page_text = f"，页码：{page}" if page is not None else ""
+        formatted_results.append(
+            f"资料{index}，混合分数{item['score']:.4f}，语义分数{item['semantic_score']:.4f}，关键词分数{item['lexical_score']:.4f}，来源：{source}{page_text}\n{content}"
+        )
+    return "\n\n".join(formatted_results)
+
+
+def hybrid_search_local_db(
+    query: str,
+    limit: int = 4,
+    semantic_limit: int = 12,
+    lexical_limit: int = 12,
+):
+    collection_name = RAG_COLLECTION_NAME
+    client = QdrantClient(path=QDRANT_PATH)
+    try:
+        if not client.collection_exists(collection_name=collection_name):
+            return "本地知识库还没有可检索的内容，请先调用 /add_urls、/add_pdfs 或 /add_texts 添加资料。"
+
+        embedding = get_embeddings()
+        query_vector = embedding.embed_query(query)
+        semantic_results = _semantic_search(
+            client=client,
+            collection_name=collection_name,
+            query_vector=query_vector,
+            limit=semantic_limit,
+        )
+        all_records = _load_collection_records(client, collection_name)
+        lexical_results = _lexical_search(query=query, records=all_records, limit=lexical_limit)
+        merged_results = _merge_hybrid_results(semantic_results, lexical_results)
+
+        if not merged_results:
+            return "本地知识库没有检索到相关内容。"
+        return merged_results[:limit]
+    finally:
         client.close()
-        return "本地知识库还没有可检索的内容，请先调用 /add_urls 添加资料。"
 
+
+def _semantic_search(client: QdrantClient, collection_name: str, query_vector, limit: int):
     points = client.query_points(
         collection_name=collection_name,
         query=query_vector,
-        limit=4,
+        limit=limit,
         with_payload=True,
     ).points
-    client.close()
-
-    if not points:
-        return "本地知识库没有检索到相关内容。"
 
     results = []
-    for index, point in enumerate(points, start=1):
+    for point in points:
         payload = point.payload or {}
         content = payload.get("page_content") or payload.get("text") or ""
-        metadata = payload.get("metadata") or {}
-        source = metadata.get("source", "")
+        if not content:
+            continue
         results.append(
-            f"资料{index}，相似度{point.score:.4f}，来源：{source}\n{content}"
+            {
+                "id": str(point.id),
+                "content": content,
+                "metadata": payload.get("metadata") or {},
+                "semantic_raw": float(point.score or 0),
+                "lexical_raw": 0.0,
+            }
         )
-    return "\n\n".join(results)
+    return results
+
+
+def _load_collection_records(client: QdrantClient, collection_name: str, batch_size: int = 256):
+    records = []
+    offset = None
+    while True:
+        points, offset = client.scroll(
+            collection_name=collection_name,
+            limit=batch_size,
+            offset=offset,
+            with_payload=True,
+            with_vectors=False,
+        )
+        for point in points:
+            payload = point.payload or {}
+            content = payload.get("page_content") or payload.get("text") or ""
+            if not content:
+                continue
+            records.append(
+                {
+                    "id": str(point.id),
+                    "content": content,
+                    "metadata": payload.get("metadata") or {},
+                    "semantic_raw": 0.0,
+                    "lexical_raw": 0.0,
+                }
+            )
+        if offset is None:
+            break
+    return records
+
+
+def _lexical_search(query: str, records: list[dict], limit: int):
+    if not query.strip() or not records:
+        return []
+
+    corpus = [record["content"] for record in records]
+    vectorizer = TfidfVectorizer(analyzer="char", ngram_range=(2, 4))
+    matrix = vectorizer.fit_transform(corpus)
+    query_vector = vectorizer.transform([query])
+    scores = cosine_similarity(query_vector, matrix).flatten()
+
+    ranked_indexes = scores.argsort()[::-1][:limit]
+    results = []
+    for index in ranked_indexes:
+        score = float(scores[index])
+        if score <= 0:
+            continue
+        record = records[index].copy()
+        record["lexical_raw"] = score
+        results.append(record)
+    return results
+
+
+def _merge_hybrid_results(semantic_results: list[dict], lexical_results: list[dict]):
+    semantic_scores = _normalize_scores({item["id"]: item["semantic_raw"] for item in semantic_results})
+    lexical_scores = _normalize_scores({item["id"]: item["lexical_raw"] for item in lexical_results})
+
+    merged = {}
+    for item in semantic_results + lexical_results:
+        doc_id = item["id"]
+        if doc_id not in merged:
+            merged[doc_id] = {
+                "id": doc_id,
+                "content": item["content"],
+                "metadata": item["metadata"],
+                "semantic_score": 0.0,
+                "lexical_score": 0.0,
+                "score": 0.0,
+            }
+        merged[doc_id]["semantic_score"] = max(
+            merged[doc_id]["semantic_score"],
+            semantic_scores.get(doc_id, 0.0),
+        )
+        merged[doc_id]["lexical_score"] = max(
+            merged[doc_id]["lexical_score"],
+            lexical_scores.get(doc_id, 0.0),
+        )
+
+    for item in merged.values():
+        item["score"] = (
+            RAG_SEMANTIC_WEIGHT * item["semantic_score"]
+            + RAG_LEXICAL_WEIGHT * item["lexical_score"]
+        )
+
+    return sorted(merged.values(), key=lambda item: item["score"], reverse=True)
+
+
+def _normalize_scores(scores: dict[str, float]):
+    if not scores:
+        return {}
+    min_score = min(scores.values())
+    max_score = max(scores.values())
+    if max_score == min_score:
+        normalized_score = 1.0 if max_score > 0 else 0.0
+        return {key: normalized_score for key in scores}
+    return {
+        key: (value - min_score) / (max_score - min_score)
+        for key, value in scores.items()
+    }
 
 
 @tool
